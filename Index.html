@@ -1,0 +1,318 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Chaos Crusher</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#080b13;color:white;font-family:Arial,sans-serif;display:flex;flex-direction:column;align-items:center;min-height:100vh}
+h2{margin:14px 0 8px;letter-spacing:3px;color:#65eaff}
+canvas{width:min(96vw,540px);height:auto;display:block;background:#090e1b;border:1px solid #24344d;border-radius:12px}
+.controls{display:flex;gap:10px;flex-wrap:wrap;justify-content:center;padding:12px}
+button{background:#14243a;color:#fff;border:1px solid #3d6b91;padding:11px 17px;border-radius:8px;font-weight:bold}
+button:active{background:#24537b}
+#info{font-size:13px;color:#9db6ce;margin-bottom:14px}
+</style>
+</head>
+<body>
+<h2>CHAOS CRUSHER</h2>
+<canvas id="game" width="540" height="960"></canvas>
+<div class="controls">
+<button onclick="togglePause()">PAUSE</button>
+<button onclick="resetGame()">RESTART</button>
+<button onclick="recordVideo()" id="record">RECORD</button>
+</div>
+<div id="info">Balls: 0 | Crusher: ACTIVE</div>
+
+<script>
+const canvas=document.getElementById("game");
+const ctx=canvas.getContext("2d");
+const W=540,H=960;
+const cx=W/2,cy=H/2;
+const arena=390;
+let balls=[],particles=[];
+let angle=0,phase=0;
+let paused=false,recording=false,recorder=null,chunks=[];
+let lastTime=0,elapsed=0;
+
+const colors=["#36e5ff","#ff4c87","#ffe45c","#9b75ff","#65ff9b","#ff9b45"];
+
+function rand(a,b){return a+Math.random()*(b-a)}
+
+function addBall(x,y,r=13,vx=rand(-3,3),vy=rand(-3,3),color=null){
+ balls.push({
+  x,y,r,vx,vy,
+  color:color||colors[Math.floor(Math.random()*colors.length)],
+  squash:1,spin:rand(0,6),cool:0
+ });
+}
+
+function resetGame(){
+ balls=[];particles=[];angle=0;phase=0;elapsed=0;
+ for(let i=0;i<7;i++){
+  addBall(cx+rand(-100,100),cy+rand(-100,100),rand(12,17));
+ }
+ paused=false;
+}
+
+function togglePause(){paused=!paused}
+
+function burst(x,y,color,n=9){
+ for(let i=0;i<n;i++){
+  let a=rand(0,Math.PI*2),s=rand(1,5);
+  particles.push({x,y,vx:Math.cos(a)*s,vy:Math.sin(a)*s,life:rand(15,35),color});
+ }
+}
+
+function closestPoint(px,py,x1,y1,x2,y2){
+ let dx=x2-x1,dy=y2-y1;
+ let t=((px-x1)*dx+(py-y1)*dy)/(dx*dx+dy*dy);
+ t=Math.max(0,Math.min(1,t));
+ return {x:x1+t*dx,y:y1+t*dy};
+}
+
+function crusherGeometry(){
+ let opening=0.18+Math.abs(Math.sin(phase))*0.65;
+ let L=220;
+ let a1=angle-opening;
+ let a2=angle+opening;
+ return [
+  {x1:cx,y1:cy,x2:cx+Math.cos(a1)*L,y2:cy+Math.sin(a1)*L,a:a1},
+  {x1:cx,y1:cy,x2:cx+Math.cos(a2)*L,y2:cy+Math.sin(a2)*L,a:a2}
+ ];
+}
+
+function update(dt){
+ let count=balls.length;
+ let speed=0.012+Math.min(count,45)*0.00065;
+ angle+=speed*dt;
+ phase+=0.035*dt*(1+count*0.012);
+
+ let jaws=crusherGeometry();
+ let closing=Math.cos(phase)>0.72;
+
+ for(let b of balls){
+  b.x+=b.vx*dt;
+  b.y+=b.vy*dt;
+  b.spin+=0.04*dt;
+  b.cool=Math.max(0,b.cool-dt);
+  b.squash+=(1-b.squash)*0.14*dt;
+
+  // Arena wall
+  let dx=b.x-cx,dy=b.y-cy;
+  let d=Math.hypot(dx,dy);
+  if(d>arena-b.r){
+   let nx=dx/d,ny=dy/d;
+   b.x=cx+nx*(arena-b.r);
+   b.y=cy+ny*(arena-b.r);
+   let dot=b.vx*nx+b.vy*ny;
+   if(dot>0){b.vx-=2*dot*nx;b.vy-=2*dot*ny}
+   b.vx*=0.98;b.vy*=0.98;
+   burst(b.x,b.y,b.color,2);
+  }
+
+  // Collisions with the two mechanical jaws
+  for(let j of jaws){
+   let p=closestPoint(b.x,b.y,j.x1,j.y1,j.x2,j.y2);
+   let dx2=b.x-p.x,dy2=b.y-p.y;
+   let dist=Math.hypot(dx2,dy2);
+   let thickness=13;
+   if(dist<b.r+thickness && dist>0.01){
+    let nx=dx2/dist,ny=dy2/dist;
+    b.x=p.x+nx*(b.r+thickness);
+    b.y=p.y+ny*(b.r+thickness);
+    let dot=b.vx*nx+b.vy*ny;
+    if(dot<0){
+     b.vx-=1.85*dot*nx;
+     b.vy-=1.85*dot*ny;
+     b.vx+=-ny*0.5;
+     b.vy+=nx*0.5;
+    }
+   }
+  }
+
+  // Chance-based crushing near the closing jaw tips
+  let tipX=(jaws[0].x2+jaws[1].x2)/2;
+  let tipY=(jaws[0].y2+jaws[1].y2)/2;
+  let td=Math.hypot(b.x-tipX,b.y-tipY);
+  if(closing && td<b.r+24 && b.cool<=0){
+   b.cool=32;
+   let chance=Math.min(0.72,0.24+count*0.009);
+   if(Math.random()<chance){
+    b.squash=0.38;
+    b.vx*=1.3;b.vy*=1.3;
+    burst(b.x,b.y,b.color,13);
+    if(b.r>8 && Math.random()<0.48 && balls.length<100){
+     let oldR=b.r;
+     b.r=oldR*0.72;
+     addBall(b.x+rand(-9,9),b.y+rand(-9,9),oldR*0.72,
+       rand(-4,4),rand(-4,4),b.color);
+    }
+   }else{
+    b.vx+=rand(-3,3);
+    b.vy+=rand(-3,3);
+   }
+  }
+ }
+
+ // Ball-to-ball collisions
+ for(let i=0;i<balls.length;i++){
+  for(let k=i+1;k<balls.length;k++){
+   let a=balls[i],b=balls[k];
+   let dx=b.x-a.x,dy=b.y-a.y;
+   let d=Math.hypot(dx,dy),min=a.r+b.r;
+   if(d<min && d>0.01){
+    let nx=dx/d,ny=dy/d;
+    let overlap=(min-d)/2;
+    a.x-=nx*overlap;a.y-=ny*overlap;
+    b.x+=nx*overlap;b.y+=ny*overlap;
+    let rel=(b.vx-a.vx)*nx+(b.vy-a.vy)*ny;
+    if(rel<0){
+     let impulse=rel*0.92;
+     a.vx+=impulse*nx;a.vy+=impulse*ny;
+     b.vx-=impulse*nx;b.vy-=impulse*ny;
+    }
+   }
+  }
+ }
+
+ balls=balls.filter(b=>b.r>5);
+ particles=particles.filter(p=>p.life>0);
+ for(let p of particles){
+  p.x+=p.vx*dt;p.y+=p.vy*dt;p.life-=dt;
+ }
+}
+
+function drawBackground(){
+ ctx.fillStyle="#090e1b";ctx.fillRect(0,0,W,H);
+ for(let i=0;i<75;i++){
+  let x=(i*83)%W,y=(i*137)%H;
+  ctx.fillStyle="rgba(100,180,255,0.25)";
+  ctx.fillRect(x,y,2,2);
+ }
+}
+
+function drawArena(){
+ ctx.save();
+ ctx.beginPath();ctx.arc(cx,cy,arena,0,Math.PI*2);
+ ctx.strokeStyle="#244c70";ctx.lineWidth=9;ctx.stroke();
+ ctx.beginPath();ctx.arc(cx,cy,arena-12,0,Math.PI*2);
+ ctx.strokeStyle="rgba(70,180,255,.22)";ctx.lineWidth=2;ctx.stroke();
+ ctx.restore();
+}
+
+function drawCrusher(){
+ let jaws=crusherGeometry();
+ ctx.save();
+ ctx.translate(cx,cy);
+ ctx.rotate(angle*0.2);
+ ctx.beginPath();ctx.arc(0,0,40,0,Math.PI*2);
+ ctx.fillStyle="#18283a";ctx.fill();
+ ctx.strokeStyle="#6deaff";ctx.lineWidth=5;ctx.stroke();
+ ctx.restore();
+
+ for(let i=0;i<jaws.length;i++){
+  let j=jaws[i];
+  ctx.save();
+  ctx.lineCap="round";
+  // Main metal jaw
+  ctx.beginPath();ctx.moveTo(j.x1,j.y1);ctx.lineTo(j.x2,j.y2);
+  ctx.strokeStyle="#354b62";ctx.lineWidth=28;ctx.stroke();
+  ctx.beginPath();ctx.moveTo(j.x1,j.y1);ctx.lineTo(j.x2,j.y2);
+  ctx.strokeStyle="#a8c7d9";ctx.lineWidth=12;ctx.stroke();
+  // Glowing edge
+  ctx.beginPath();ctx.moveTo(j.x1,j.y1);ctx.lineTo(j.x2,j.y2);
+  ctx.strokeStyle="rgba(65,230,255,.8)";ctx.lineWidth=3;ctx.stroke();
+  // Claw tip
+  ctx.translate(j.x2,j.y2);
+  ctx.rotate(j.a);
+  ctx.beginPath();
+  ctx.moveTo(-8,-3);ctx.lineTo(0,0);ctx.lineTo(-18,25);
+  ctx.strokeStyle="#ff596e";ctx.lineWidth=13;ctx.lineCap="round";ctx.stroke();
+  ctx.restore();
+ }
+}
+
+function drawBalls(){
+ for(let b of balls){
+  ctx.save();
+  ctx.translate(b.x,b.y);
+  ctx.scale(1,b.squash);
+  ctx.shadowBlur=18;ctx.shadowColor=b.color;
+  let g=ctx.createRadialGradient(-b.r*.35,-b.r*.4,2,0,0,b.r*1.3);
+  g.addColorStop(0,"#ffffff");g.addColorStop(.22,b.color);g.addColorStop(1,"#142033");
+  ctx.beginPath();ctx.arc(0,0,b.r,0,Math.PI*2);
+  ctx.fillStyle=g;ctx.fill();
+  ctx.restore();
+ }
+}
+
+function drawParticles(){
+ for(let p of particles){
+  ctx.globalAlpha=Math.max(0,p.life/35);
+  ctx.fillStyle=p.color;
+  ctx.beginPath();ctx.arc(p.x,p.y,3,0,Math.PI*2);ctx.fill();
+ }
+ ctx.globalAlpha=1;
+}
+
+function draw(){
+ drawBackground();drawArena();drawCrusher();drawBalls();drawParticles();
+ ctx.fillStyle="#fff";ctx.font="bold 20px Arial";
+ ctx.fillText("BALLS: "+balls.length,25,42);
+ ctx.fillStyle="#62eaff";ctx.font="14px Arial";
+ ctx.fillText("CRUSHER CHAOS",25,65);
+ if(paused){
+  ctx.fillStyle="rgba(0,0,0,.5)";ctx.fillRect(0,0,W,H);
+  ctx.fillStyle="white";ctx.font="bold 38px Arial";
+  ctx.textAlign="center";ctx.fillText("PAUSED",cx,cy);
+  ctx.textAlign="left";
+ }
+}
+
+function loop(t){
+ let dt=Math.min((t-lastTime)/16.67||1,2);
+ lastTime=t;
+ if(!paused)update(dt);
+ draw();
+ document.getElementById("info").textContent=
+  "Balls: "+balls.length+" | Crusher: "+(paused?"PAUSED":"ACTIVE");
+ requestAnimationFrame(loop);
+}
+
+function recordVideo(){
+ if(recording){
+  recorder.stop();
+  recording=false;
+  document.getElementById("record").textContent="RECORD";
+  return;
+ }
+ if(!canvas.captureStream || !window.MediaRecorder){
+  alert("Recording is not supported in this browser.");
+  return;
+ }
+ let stream=canvas.captureStream(60);
+ let type=MediaRecorder.isTypeSupported("video/webm;codecs=vp9")?
+  "video/webm;codecs=vp9":"video/webm";
+ recorder=new MediaRecorder(stream,{mimeType:type});
+ chunks=[];
+ recorder.ondataavailable=e=>{if(e.data.size)chunks.push(e.data)};
+ recorder.onstop=()=>{
+  let blob=new Blob(chunks,{type:"video/webm"});
+  let url=URL.createObjectURL(blob);
+  let a=document.createElement("a");
+  a.href=url;a.download="chaos-crusher.webm";a.click();
+  URL.revokeObjectURL(url);
+ };
+ recorder.start();
+ recording=true;
+ document.getElementById("record").textContent="STOP RECORDING";
+}
+
+resetGame();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
